@@ -124,7 +124,7 @@ streamlit run app.py
 ## 📝 CSV Format
 
 Your CSV should have these columns:
-- `content` - Review text (required)
+- `content` - Review text (required). Uploads also accept `review`, `review_text`, `tweet_text`, `full_text`, `text`, `comment`, `feedback`, or `message`, so Xquik exports work without renaming columns.
 - `score` - Star rating 1-5 (required)
 - `userLang` - Language code (optional)
 - `app_id` - App identifier (optional)

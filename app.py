@@ -22,6 +22,11 @@ COLORS = {
     'text_heading': '#1E3A4C',  # Even darker for headings
 }
 
+REVIEW_TEXT_COLUMNS = [
+    'content', 'review', 'reviews', 'review_text', 'tweet_text', 'full_text',
+    'text', 'comment', 'comments', 'feedback', 'message'
+]
+
 # Page configuration
 st.set_page_config(
     page_title="AI Product Feedback Analyzer",
@@ -598,7 +603,10 @@ def simple_cluster(texts, original_reviews, n_clusters=6):
 def process_data(df, sentiment_filter="All", app_filter="All"):
     df = df.copy()
     if 'content' not in df.columns:
-        text_cols = [col for col in df.columns if any(x in col.lower() for x in ['text', 'review', 'content'])]
+        normalized_columns = {str(col).strip().lower(): col for col in df.columns}
+        text_cols = [normalized_columns[col] for col in REVIEW_TEXT_COLUMNS if col in normalized_columns]
+        if not text_cols:
+            text_cols = [col for col in df.columns if any(x in col.lower() for x in ['text', 'review', 'content', 'comment', 'feedback', 'message'])]
         if text_cols: df['content'] = df[text_cols[0]]
         else: return None
     
@@ -796,12 +804,24 @@ def main():
         data_source = st.radio("Choose:", ["📊 Sample Dataset", "📤 Upload CSV"], index=0, label_visibility="collapsed")
         
         if data_source == "📤 Upload CSV":
-            uploaded = st.file_uploader("Upload", type=['csv'], label_visibility="collapsed")
+            uploaded = st.file_uploader(
+                "Upload",
+                type=['csv'],
+                help="Supports content, review, tweet_text, full_text, text, comment, feedback, or message columns.",
+                label_visibility="collapsed"
+            )
             if uploaded:
-                st.session_state.df = pd.read_csv(uploaded)
-                st.session_state.ai_report = None
-                st.session_state.analyzed = False
-                st.success(f"✅ {len(st.session_state.df):,} reviews")
+                try:
+                    uploaded_df = pd.read_csv(uploaded)
+                    if uploaded_df.empty:
+                        st.warning("Uploaded CSV has no rows to analyze.")
+                    else:
+                        st.session_state.df = uploaded_df
+                        st.session_state.ai_report = None
+                        st.session_state.analyzed = False
+                        st.success(f"✅ {len(st.session_state.df):,} reviews")
+                except Exception as exc:
+                    st.error(f"Could not read CSV: {exc}")
         else:
             if st.session_state.df is None:
                 st.session_state.df = load_sample_data()

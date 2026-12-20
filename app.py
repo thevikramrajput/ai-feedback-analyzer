@@ -460,63 +460,131 @@ st.markdown(f"""
 
 # ============== AI SUMMARIZATION ==============
 
-@st.cache_resource
+import requests as _requests
+
+HF_API_URL = "https://router.huggingface.co/hf-inference/models/facebook/bart-large-cnn"
+
+def _get_hf_headers():
+    """Get authorization headers using HF_TOKEN from environment."""
+    token = os.environ.get("HF_TOKEN", "").strip()
+    if token:
+        return {"Authorization": f"Bearer {token}"}
+    return {}
+
+
+def _has_hf_token():
+    return bool(os.environ.get("HF_TOKEN", "").strip())
+
+
 def load_summarizer():
+    """Returns a marker dict; actual summarization is done via API or fallback."""
+    return {"type": "hf_api"}
+
+
+def _try_hf_api(text, max_len=150):
+    """Try summarizing via HuggingFace Inference API. Returns (summary, error)."""
     try:
-        from transformers import T5Tokenizer, T5ForConditionalGeneration
-        model_name = "t5-small"
-        tokenizer = T5Tokenizer.from_pretrained(model_name)
-        model = T5ForConditionalGeneration.from_pretrained(model_name)
-        return {'tokenizer': tokenizer, 'model': model}
+        if not _has_hf_token():
+            return "", "HF_TOKEN secret is not set on this Space"
+        headers = _get_hf_headers()
+        payload = {
+            "inputs": text[:1024],
+            "parameters": {"max_length": max_len, "min_length": 20, "do_sample": False},
+            "options": {"wait_for_model": True}
+        }
+        resp = _requests.post(HF_API_URL, headers=headers, json=payload, timeout=120)
+        if resp.status_code == 200:
+            result = resp.json()
+            if isinstance(result, list) and len(result) > 0:
+                return result[0].get("summary_text", ""), None
+            return "", f"Unexpected response: {result}"
+        return "", f"API returned {resp.status_code}: {resp.text[:200]}"
+    except _requests.exceptions.Timeout:
+        return "", "API request timed out"
     except Exception as e:
-        st.warning(f"AI Model loading failed: {e}")
-        return None
+        return "", str(e)
+
+
+def _fallback_summary(texts, label="Reviews"):
+    """Generate a simple extractive summary from the text list (no API needed)."""
+    if not texts:
+        return ""
+    stopwords = {'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for',
+                 'of', 'with', 'by', 'from', 'is', 'are', 'was', 'were', 'be', 'been',
+                 'have', 'has', 'had', 'do', 'does', 'did', 'will', 'would', 'it', 'its',
+                 'this', 'that', 'i', 'me', 'my', 'you', 'your', 'we', 'they', 'app',
+                 'not', 'just', 'very', 'much', 'really', 'can', 'get', 'use', 'one',
+                 'like', 'even', 'also', 'still', 'dont', 'cant', 'ive', 'im', 'its'}
+    word_counts = Counter()
+    for t in texts:
+        words = [w for w in re.findall(r'\b[a-z]{3,}\b', str(t).lower()) if w not in stopwords]
+        word_counts.update(words)
+    top_words = [w for w, _ in word_counts.most_common(8)]
+    if not top_words:
+        return f"{len(texts)} reviews analyzed."
+    return f"Based on {len(texts)} reviews, the most mentioned topics are: {', '.join(top_words)}. Key themes include issues with {top_words[0]} and {top_words[1] if len(top_words) > 1 else 'general feedback'}."
 
 
 def summarize_text(text, summarizer, max_len=150):
+    """Try HF API first, return None if it fails (fallback handled at report level)."""
     if not summarizer or not text or len(text.strip()) < 50:
         return None
-    try:
-        tokenizer = summarizer['tokenizer']
-        model = summarizer['model']
-        input_text = f"summarize: {text[:1500]}"
-        inputs = tokenizer.encode(input_text, return_tensors="pt", max_length=512, truncation=True)
-        outputs = model.generate(inputs, max_length=max_len, min_length=30, num_beams=4, early_stopping=True, no_repeat_ngram_size=2)
-        return tokenizer.decode(outputs[0], skip_special_tokens=True)
-    except:
-        return None
+    summary, error = _try_hf_api(text, max_len)
+    if summary:
+        return summary
+    return None  # caller will use fallback
 
 
 def generate_detailed_ai_summary(df, cluster_info, summarizer):
     report = {
         'overall_summary': '', 'negative_summary': '', 'positive_summary': '',
         'login_summary': '', 'bugs_summary': '', 'features_summary': '', 'messaging_summary': '',
-        'top_complaints': [], 'top_praises': [], 'action_items': []
+        'top_complaints': [], 'top_praises': [], 'action_items': [], 'used_fallback': False
     }
     
+    # Test API with a quick probe first
+    api_works = False
+    if summarizer:
+        test_summary, test_err = _try_hf_api("Users are reporting issues with login and performance. Many reviews mention bugs and crashes.", max_len=50)
+        if test_summary:
+            api_works = True
+        else:
+            st.info(f"⚡ AI API unavailable ({test_err or 'unknown'}). Using keyword-based analysis instead.")
+            report['used_fallback'] = True
+    
+    # === Overall Summary ===
     all_reviews = df['content'].astype(str).tolist()[:50]
     combined_all = " | ".join([r[:150] for r in all_reviews if len(r) > 20])
-    if summarizer and combined_all:
+    if api_works and combined_all:
         report['overall_summary'] = summarize_text(f"User reviews summary: {combined_all}", summarizer, max_len=200) or ""
+    if not report['overall_summary']:
+        report['overall_summary'] = _fallback_summary(all_reviews, "All reviews")
     
+    # === Negative Reviews ===
     negative_df = df[df['sentiment'] == 'negative'] if 'sentiment' in df.columns else pd.DataFrame()
     if len(negative_df) > 0:
         neg_reviews = negative_df['content'].astype(str).tolist()[:40]
         combined_neg = " | ".join([r[:150] for r in neg_reviews if len(r) > 20])
-        if summarizer and combined_neg:
+        if api_works and combined_neg:
             report['negative_summary'] = summarize_text(f"Users are complaining: {combined_neg}", summarizer, max_len=200) or ""
+        if not report['negative_summary']:
+            report['negative_summary'] = _fallback_summary(neg_reviews, "Negative reviews")
         for review in neg_reviews[:5]:
             if len(review) > 30: report['top_complaints'].append(review[:200])
     
+    # === Positive Reviews ===
     positive_df = df[df['sentiment'] == 'positive'] if 'sentiment' in df.columns else pd.DataFrame()
     if len(positive_df) > 0:
         pos_reviews = positive_df['content'].astype(str).tolist()[:30]
         combined_pos = " | ".join([r[:150] for r in pos_reviews if len(r) > 20])
-        if summarizer and combined_pos:
+        if api_works and combined_pos:
             report['positive_summary'] = summarize_text(f"Users love: {combined_pos}", summarizer, max_len=150) or ""
+        if not report['positive_summary']:
+            report['positive_summary'] = _fallback_summary(pos_reviews, "Positive reviews")
         for review in pos_reviews[:3]:
             if len(review) > 30: report['top_praises'].append(review[:200])
     
+    # === Category Summaries ===
     category_labels = {'Login/Account Issues': 'login_summary', 'Performance/Bugs': 'bugs_summary',
                        'Feature Requests': 'features_summary', 'Notifications/Messaging': 'messaging_summary'}
     for cluster_id, info in cluster_info.items():
@@ -525,10 +593,13 @@ def generate_detailed_ai_summary(df, cluster_info, summarizer):
             texts = info.get('all_texts', [])[:25]
             if texts:
                 combined = " | ".join([str(t)[:150] for t in texts if len(str(t)) > 20])
-                if summarizer and combined:
-                    key = category_labels[label]
-                    report[key] = summarize_text(f"Issues about {label}: {combined}", summarizer, max_len=150) or f"{len(texts)} reviews"
+                key = category_labels[label]
+                if api_works and combined:
+                    report[key] = summarize_text(f"Issues about {label}: {combined}", summarizer, max_len=150) or ""
+                if not report.get(key):
+                    report[key] = _fallback_summary(texts, label)
     
+    # === Action Items ===
     if report['negative_summary']:
         report['action_items'].append(f"🔴 Address: {report['negative_summary'][:150]}...")
     for label, key in category_labels.items():

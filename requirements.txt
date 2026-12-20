@@ -1,16 +1,7 @@
-
 # AI Product Feedback Analyzer - Dependencies
-
-# Data Processing
-pandas==2.3.3
-numpy==2.2.6
-
-# Machine Learning
-scikit-learn==1.7.2
-
-# Frontend Dashboard
+pandas
+numpy
+scikit-learn
 streamlit==1.65.0
-plotly==7.2.0
-
-# HTTP Client (for HuggingFace Inference API)
-requests==2.34.2
+plotly
+requests

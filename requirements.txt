@@ -2,6 +2,6 @@
 pandas
 numpy
 scikit-learn
-streamlit==1.65.0
+streamlit
 plotly
 requests

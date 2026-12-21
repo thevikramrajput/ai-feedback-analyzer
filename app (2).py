@@ -460,10 +460,25 @@ st.markdown(f"""
 
 # ============== AI SUMMARIZATION ==============
 
+import requests as _requests
+
 # The model name and the API key come from Streamlit secrets (Manage app > Settings >
 # Secrets) or from the environment. No key is ever committed to this repo.
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-helium").strip()
 _KEY_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+
+
+def _get_setting(name, default=""):
+    """Read a setting from Streamlit secrets first, then the environment."""
+    try:
+        value = st.secrets[name]
+    except Exception:
+        value = os.environ.get(name, "")
+    value = str(value).strip() if value else ""
+    return value or default
+
+
+GEMINI_MODEL = _get_setting("GEMINI_MODEL", "gemini-helium")
+GEMINI_API_BASE = _get_setting("GEMINI_API_BASE", "https://generativelanguage.googleapis.com/v1beta")
 
 SUMMARY_INSTRUCTIONS = (
     "You are a product analyst summarizing app-store user feedback. "
@@ -510,30 +525,29 @@ def load_summarizer():
 
 
 def _gemini_generate(prompt, max_tokens=1200, instructions=SUMMARY_INSTRUCTIONS):
-    """Run one Gemini request. Returns (text, error); text is empty when it fails."""
+    """Run one Gemini generateContent request. Returns (text, error); text is empty when it fails."""
     api_key = _get_api_key()
     if not api_key:
         return "", "no Gemini API key is configured for this app"
+    url = f"{GEMINI_API_BASE}/models/{GEMINI_MODEL}:generateContent"
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "systemInstruction": {"parts": [{"text": instructions}]},
+        "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.3},
+    }
     try:
-        from google import genai
-        client = genai.Client(api_key=api_key)
-        if hasattr(client, "interactions"):
-            interaction = client.interactions.create(
-                model=GEMINI_MODEL,
-                input=prompt,
-                system_instruction=instructions,
-                generation_config={"max_output_tokens": max_tokens, "thinking_level": "low"},
-            )
-            text = (getattr(interaction, "output_text", "") or "").strip()
-        else:
-            response = client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=f"{instructions}\n\n{prompt}",
-                config={"max_output_tokens": max_tokens},
-            )
-            text = (getattr(response, "text", "") or "").strip()
+        resp = _requests.post(url, params={"key": api_key}, json=payload, timeout=90)
+        if resp.status_code != 200:
+            return "", f"HTTP {resp.status_code}: {resp.text[:200]}"
+        data = resp.json()
+        candidates = data.get("candidates") or []
+        if not candidates:
+            feedback = str(data.get("promptFeedback", ""))[:150]
+            return "", f"no candidates returned ({feedback})"
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        text = "".join(part.get("text", "") for part in parts).strip()
         if not text:
-            return "", "the model returned an empty response"
+            return "", f"empty text (finishReason={candidates[0].get('finishReason')})"
         return text, None
     except Exception as exc:
         return "", f"{type(exc).__name__}: {exc}"

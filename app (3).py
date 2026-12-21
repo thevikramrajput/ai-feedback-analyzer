@@ -460,10 +460,26 @@ st.markdown(f"""
 
 # ============== AI SUMMARIZATION ==============
 
+import time
+import requests as _requests
+
 # The model name and the API key come from Streamlit secrets (Manage app > Settings >
 # Secrets) or from the environment. No key is ever committed to this repo.
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-helium").strip()
 _KEY_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+
+
+def _get_setting(name, default=""):
+    """Read a setting from Streamlit secrets first, then the environment."""
+    try:
+        value = st.secrets[name]
+    except Exception:
+        value = os.environ.get(name, "")
+    value = str(value).strip() if value else ""
+    return value or default
+
+
+GEMINI_MODEL = _get_setting("GEMINI_MODEL", "gemini-helium")
+GEMINI_API_BASE = _get_setting("GEMINI_API_BASE", "https://generativelanguage.googleapis.com/v1beta")
 
 SUMMARY_INSTRUCTIONS = (
     "You are a product analyst summarizing app-store user feedback. "
@@ -510,43 +526,35 @@ def load_summarizer():
 
 
 def _gemini_generate(prompt, max_tokens=1200, instructions=SUMMARY_INSTRUCTIONS):
-    """Run one Gemini request. Returns (text, error); text is empty when it fails."""
+    """Run one Gemini generateContent request. Returns (text, error); text is empty when it fails."""
     api_key = _get_api_key()
     if not api_key:
         return "", "no Gemini API key is configured for this app"
+    url = f"{GEMINI_API_BASE}/models/{GEMINI_MODEL}:generateContent"
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "systemInstruction": {"parts": [{"text": instructions}]},
+        "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.3},
+    }
     try:
-        from google import genai
-        client = genai.Client(api_key=api_key)
-        text = ""
-        last_error = None
-        # Preferred path: the stable generateContent method.
-        if hasattr(client, "models"):
-            try:
-                response = client.models.generate_content(
-                    model=GEMINI_MODEL,
-                    contents=prompt,
-                    config={
-                        "system_instruction": instructions,
-                        "max_output_tokens": max_tokens,
-                    },
-                )
-                text = (getattr(response, "text", "") or "").strip()
-            except Exception as exc:
-                last_error = f"{type(exc).__name__}: {exc}"
-        # Fallback: the newer Interactions API.
-        if not text and hasattr(client, "interactions"):
-            try:
-                interaction = client.interactions.create(
-                    model=GEMINI_MODEL,
-                    input=prompt,
-                    system_instruction=instructions,
-                    generation_config={"max_output_tokens": max_tokens},
-                )
-                text = (getattr(interaction, "output_text", "") or "").strip()
-            except Exception as exc:
-                last_error = f"{type(exc).__name__}: {exc}"
+        resp = None
+        for attempt in range(3):
+            resp = _requests.post(url, params={"key": api_key}, json=payload, timeout=90)
+            if resp.status_code in (429, 500, 503) and attempt < 2:
+                time.sleep(2 + 3 * attempt)  # brief backoff on quota spikes / busy model
+                continue
+            break
+        if resp.status_code != 200:
+            return "", f"HTTP {resp.status_code}: {resp.text[:200]}"
+        data = resp.json()
+        candidates = data.get("candidates") or []
+        if not candidates:
+            feedback = str(data.get("promptFeedback", ""))[:150]
+            return "", f"no candidates returned ({feedback})"
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        text = "".join(part.get("text", "") for part in parts).strip()
         if not text:
-            return "", last_error or "the model returned an empty response"
+            return "", f"empty text (finishReason={candidates[0].get('finishReason')})"
         return text, None
     except Exception as exc:
         return "", f"{type(exc).__name__}: {exc}"

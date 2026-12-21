@@ -460,49 +460,79 @@ st.markdown(f"""
 
 # ============== AI SUMMARIZATION ==============
 
-import requests as _requests
+# The model name and the API key come from Streamlit secrets (Manage app > Settings >
+# Secrets) or from the environment. No key is ever committed to this repo.
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-helium").strip()
+_KEY_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
 
-HF_API_URL = "https://router.huggingface.co/hf-inference/models/facebook/bart-large-cnn"
-
-def _get_hf_headers():
-    """Get authorization headers using HF_TOKEN from environment."""
-    token = os.environ.get("HF_TOKEN", "").strip()
-    if token:
-        return {"Authorization": f"Bearer {token}"}
-    return {}
+SUMMARY_INSTRUCTIONS = (
+    "You are a product analyst summarizing app-store user feedback. "
+    "Write 2-3 plain sentences that name the concrete themes, features and problems people mention. "
+    "Do not invent details that are not in the reviews, and do not mention that you are an AI."
+)
 
 
-def _has_hf_token():
-    return bool(os.environ.get("HF_TOKEN", "").strip())
+def _get_api_key():
+    """Read the Gemini API key from Streamlit secrets first, then the environment."""
+    for name in _KEY_NAMES:
+        try:
+            value = st.secrets.get(name, "")
+        except Exception:
+            value = ""
+        if value:
+            return str(value).strip()
+    for name in _KEY_NAMES:
+        value = os.environ.get(name, "")
+        if value:
+            return value.strip()
+    return ""
+
+
+def _has_api_key():
+    return bool(_get_api_key())
 
 
 def load_summarizer():
-    """Returns a marker dict; actual summarization is done via API or fallback."""
-    return {"type": "hf_api"}
+    """Returns a marker dict; the actual summarization runs through the Gemini API."""
+    return {"type": "gemini", "model": GEMINI_MODEL}
 
 
-def _try_hf_api(text, max_len=150):
-    """Try summarizing via HuggingFace Inference API. Returns (summary, error)."""
+def _gemini_generate(prompt, max_tokens=400, instructions=SUMMARY_INSTRUCTIONS):
+    """Run one Gemini request. Returns (text, error); text is empty when it fails."""
+    api_key = _get_api_key()
+    if not api_key:
+        return "", "no Gemini API key is configured for this app"
     try:
-        if not _has_hf_token():
-            return "", "HF_TOKEN secret is not set on this Space"
-        headers = _get_hf_headers()
-        payload = {
-            "inputs": text[:1024],
-            "parameters": {"max_length": max_len, "min_length": 20, "do_sample": False},
-            "options": {"wait_for_model": True}
-        }
-        resp = _requests.post(HF_API_URL, headers=headers, json=payload, timeout=120)
-        if resp.status_code == 200:
-            result = resp.json()
-            if isinstance(result, list) and len(result) > 0:
-                return result[0].get("summary_text", ""), None
-            return "", f"Unexpected response: {result}"
-        return "", f"API returned {resp.status_code}: {resp.text[:200]}"
-    except _requests.exceptions.Timeout:
-        return "", "API request timed out"
-    except Exception as e:
-        return "", str(e)
+        from google import genai
+        client = genai.Client(api_key=api_key)
+        if hasattr(client, "interactions"):
+            interaction = client.interactions.create(
+                model=GEMINI_MODEL,
+                input=prompt,
+                system_instruction=instructions,
+                generation_config={"max_output_tokens": max_tokens},
+            )
+            text = (getattr(interaction, "output_text", "") or "").strip()
+        else:
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=f"{instructions}\n\n{prompt}",
+                config={"max_output_tokens": max_tokens},
+            )
+            text = (getattr(response, "text", "") or "").strip()
+        if not text:
+            return "", "the model returned an empty response"
+        return text, None
+    except Exception as exc:
+        return "", f"{type(exc).__name__}: {exc}"
+
+
+def summarize_text(text, summarizer, max_len=300):
+    """Summarize review text with Gemini. Returns None when the model call fails."""
+    if not summarizer or not text or len(text.strip()) < 50:
+        return None
+    summary, _error = _gemini_generate(f"Summarize this user feedback:\n{text}", max_tokens=max_len)
+    return summary or None
 
 
 def _fallback_summary(texts, label="Reviews"):
@@ -525,65 +555,62 @@ def _fallback_summary(texts, label="Reviews"):
     return f"Based on {len(texts)} reviews, the most mentioned topics are: {', '.join(top_words)}. Key themes include issues with {top_words[0]} and {top_words[1] if len(top_words) > 1 else 'general feedback'}."
 
 
-def summarize_text(text, summarizer, max_len=150):
-    """Try HF API first, return None if it fails (fallback handled at report level)."""
-    if not summarizer or not text or len(text.strip()) < 50:
-        return None
-    summary, error = _try_hf_api(text, max_len)
-    if summary:
-        return summary
-    return None  # caller will use fallback
-
-
 def generate_detailed_ai_summary(df, cluster_info, summarizer):
     report = {
         'overall_summary': '', 'negative_summary': '', 'positive_summary': '',
         'login_summary': '', 'bugs_summary': '', 'features_summary': '', 'messaging_summary': '',
-        'top_complaints': [], 'top_praises': [], 'action_items': [], 'used_fallback': False
+        'top_complaints': [], 'top_praises': [], 'action_items': [], 'used_fallback': False,
+        'model': GEMINI_MODEL, 'review_count': int(len(df))
     }
-    
-    # Test API with a quick probe first
+
+    # One cheap probe decides whether the model is reachable for this run.
     api_works = False
+    api_error = None
     if summarizer:
-        test_summary, test_err = _try_hf_api("Users are reporting issues with login and performance. Many reviews mention bugs and crashes.", max_len=50)
-        if test_summary:
-            api_works = True
-        else:
-            st.info(f"⚡ AI API unavailable ({test_err or 'unknown'}). Using keyword-based analysis instead.")
-            report['used_fallback'] = True
-    
+        probe, api_error = _gemini_generate(
+            "Summarize this user feedback: Users are reporting issues with login and performance.",
+            max_tokens=80
+        )
+        api_works = bool(probe)
+    if not api_works:
+        st.warning(
+            f"⚡ Gemini summaries are unavailable right now ({api_error or 'unknown error'}). "
+            "Showing keyword-based analysis instead."
+        )
+        report['used_fallback'] = True
+
     # === Overall Summary ===
     all_reviews = df['content'].astype(str).tolist()[:50]
     combined_all = " | ".join([r[:150] for r in all_reviews if len(r) > 20])
     if api_works and combined_all:
-        report['overall_summary'] = summarize_text(f"User reviews summary: {combined_all}", summarizer, max_len=200) or ""
+        report['overall_summary'] = summarize_text(f"Overall user feedback:\n{combined_all}", summarizer, max_len=400) or ""
     if not report['overall_summary']:
         report['overall_summary'] = _fallback_summary(all_reviews, "All reviews")
-    
+
     # === Negative Reviews ===
     negative_df = df[df['sentiment'] == 'negative'] if 'sentiment' in df.columns else pd.DataFrame()
     if len(negative_df) > 0:
         neg_reviews = negative_df['content'].astype(str).tolist()[:40]
         combined_neg = " | ".join([r[:150] for r in neg_reviews if len(r) > 20])
         if api_works and combined_neg:
-            report['negative_summary'] = summarize_text(f"Users are complaining: {combined_neg}", summarizer, max_len=200) or ""
+            report['negative_summary'] = summarize_text(f"Complaints from unhappy users:\n{combined_neg}", summarizer, max_len=400) or ""
         if not report['negative_summary']:
             report['negative_summary'] = _fallback_summary(neg_reviews, "Negative reviews")
         for review in neg_reviews[:5]:
             if len(review) > 30: report['top_complaints'].append(review[:200])
-    
+
     # === Positive Reviews ===
     positive_df = df[df['sentiment'] == 'positive'] if 'sentiment' in df.columns else pd.DataFrame()
     if len(positive_df) > 0:
         pos_reviews = positive_df['content'].astype(str).tolist()[:30]
         combined_pos = " | ".join([r[:150] for r in pos_reviews if len(r) > 20])
         if api_works and combined_pos:
-            report['positive_summary'] = summarize_text(f"Users love: {combined_pos}", summarizer, max_len=150) or ""
+            report['positive_summary'] = summarize_text(f"What users praise:\n{combined_pos}", summarizer, max_len=300) or ""
         if not report['positive_summary']:
             report['positive_summary'] = _fallback_summary(pos_reviews, "Positive reviews")
         for review in pos_reviews[:3]:
             if len(review) > 30: report['top_praises'].append(review[:200])
-    
+
     # === Category Summaries ===
     category_labels = {'Login/Account Issues': 'login_summary', 'Performance/Bugs': 'bugs_summary',
                        'Feature Requests': 'features_summary', 'Notifications/Messaging': 'messaging_summary'}
@@ -595,10 +622,10 @@ def generate_detailed_ai_summary(df, cluster_info, summarizer):
                 combined = " | ".join([str(t)[:150] for t in texts if len(str(t)) > 20])
                 key = category_labels[label]
                 if api_works and combined:
-                    report[key] = summarize_text(f"Issues about {label}: {combined}", summarizer, max_len=150) or ""
+                    report[key] = summarize_text(f"Feedback about {label}:\n{combined}", summarizer, max_len=300) or ""
                 if not report.get(key):
                     report[key] = _fallback_summary(texts, label)
-    
+
     # === Action Items ===
     if report['negative_summary']:
         report['action_items'].append(f"🔴 Address: {report['negative_summary'][:150]}...")
@@ -606,7 +633,7 @@ def generate_detailed_ai_summary(df, cluster_info, summarizer):
         if report.get(key):
             icons = {'login_summary': '🔐', 'bugs_summary': '🐛', 'features_summary': '✨', 'messaging_summary': '💬'}
             report['action_items'].append(f"{icons.get(key, '📌')} {label}: {report[key][:120]}...")
-    
+
     return report
 
 
@@ -800,6 +827,10 @@ def render_issues_chart(top_issues):
 def render_ai_summary(report):
     st.markdown("---")
     st.markdown("<h2>🤖 AI-Generated Insights</h2>", unsafe_allow_html=True)
+    if report.get('used_fallback'):
+        st.caption(f"Keyword-based summary · {report.get('review_count', 0)} reviews analyzed")
+    else:
+        st.caption(f"Generated by {report.get('model', GEMINI_MODEL)} · {report.get('review_count', 0)} reviews analyzed")
     
     if report.get('overall_summary'):
         st.markdown(f"""<div class="summary-card"><h4>📋 Overall Summary</h4><p>{report['overall_summary']}</p></div>""", unsafe_allow_html=True)

@@ -472,13 +472,25 @@ SUMMARY_INSTRUCTIONS = (
 )
 
 
+def _secrets_report():
+    """Diagnostic for the deploy log: which secret names the runtime can see (never values)."""
+    try:
+        names = sorted(list(st.secrets.keys()))
+        return f"secrets_ok names={names}"
+    except Exception as exc:
+        return f"secrets_error {type(exc).__name__}: {exc}"
+
+
 def _get_api_key():
     """Read the Gemini API key from Streamlit secrets first, then the environment."""
     for name in _KEY_NAMES:
         try:
-            value = st.secrets.get(name, "")
+            value = st.secrets[name]
         except Exception:
-            value = ""
+            try:
+                value = st.secrets.get(name, "")
+            except Exception:
+                value = ""
         if value:
             return str(value).strip()
     for name in _KEY_NAMES:
@@ -573,6 +585,7 @@ def generate_detailed_ai_summary(df, cluster_info, summarizer):
         )
         api_works = bool(probe)
     if not api_works:
+        print(f"[gemini] {_secrets_report()} | error={api_error}", flush=True)
         st.warning(
             f"⚡ Gemini summaries are unavailable right now ({api_error or 'unknown error'}). "
             "Showing keyword-based analysis instead."

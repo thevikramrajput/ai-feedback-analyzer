@@ -1,19 +1,8 @@
----
-title: AI Feedback Analyzer
-emoji: 📊
-colorFrom: purple
-colorTo: blue
-sdk: streamlit
-sdk_version: "1.28.2"
-app_file: app.py
-pinned: false
----
-
 # AI Product Feedback Analyzer
 
 A production-style AI system that converts raw user reviews into actionable product insights using NLP and pre-trained models.
 
-**🔗 Live Demo:** [Hugging Face Spaces](https://huggingface.co/spaces/thevikramrajput/ai-feedback-analyzer)
+**🔗 Live Demo:** [vikram-ai-feedback-analyzer.streamlit.app](https://vikram-ai-feedback-analyzer.streamlit.app)
 
 ## 🎯 Problem Statement
 
@@ -63,14 +52,14 @@ Click "Generate Detailed AI Summary" to get:
 | FastAPI | Backend API (local) |
 | Pandas, NumPy | Data processing |
 | scikit-learn | KMeans clustering |
-| Transformers | T5 model for AI summarization |
+| Google Gemini API | AI-generated summaries (`gemini-helium`) |
 | Plotly | Interactive charts |
 
 ## 📁 Project Structure
 
 ```
 ai-feedback-analyzer/
-├── app.py               # Main Streamlit app (HF Spaces)
+├── app.py               # Main Streamlit app (deployed on Streamlit Community Cloud)
 ├── requirements.txt     # Dependencies
 ├── data/
 │   └── Training_Data.csv
@@ -87,8 +76,20 @@ ai-feedback-analyzer/
 
 ## ⚡ Quick Start
 
-### Hugging Face Spaces (Recommended)
-Visit: https://huggingface.co/spaces/thevikramrajput/ai-feedback-analyzer
+### Streamlit Community Cloud
+Visit: https://vikram-ai-feedback-analyzer.streamlit.app
+
+The AI summary button needs a Gemini API key. On Streamlit Community Cloud add it
+under **Manage app > Settings > Secrets** (never in the repo):
+
+```toml
+GEMINI_API_KEY = "your-gemini-api-key"
+# optional, defaults to gemini-helium
+# GEMINI_MODEL = "gemini-helium"
+```
+
+Locally, the same values can come from environment variables. Without a key the
+app still works: it falls back to a keyword summary and says so.
 
 ### Local Development
 

@@ -460,9 +460,12 @@ st.markdown(f"""
 
 # ============== AI SUMMARIZATION ==============
 
+import requests as _requests
+
 # The model name and the API key come from Streamlit secrets (Manage app > Settings >
 # Secrets) or from the environment. No key is ever committed to this repo.
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-helium").strip()
+GEMINI_API_BASE = os.environ.get("GEMINI_API_BASE", "https://generativelanguage.googleapis.com/v1beta").strip()
 _KEY_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
 
 SUMMARY_INSTRUCTIONS = (
@@ -509,37 +512,36 @@ def load_summarizer():
     return {"type": "gemini", "model": GEMINI_MODEL}
 
 
-def _gemini_generate(prompt, max_tokens=400, instructions=SUMMARY_INSTRUCTIONS):
-    """Run one Gemini request. Returns (text, error); text is empty when it fails."""
+def _gemini_generate(prompt, max_tokens=1200, instructions=SUMMARY_INSTRUCTIONS):
+    """Run one Gemini generateContent request. Returns (text, error); text is empty when it fails."""
     api_key = _get_api_key()
     if not api_key:
         return "", "no Gemini API key is configured for this app"
+    url = f"{GEMINI_API_BASE}/models/{GEMINI_MODEL}:generateContent"
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "systemInstruction": {"parts": [{"text": instructions}]},
+        "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.3},
+    }
     try:
-        from google import genai
-        client = genai.Client(api_key=api_key)
-        if hasattr(client, "interactions"):
-            interaction = client.interactions.create(
-                model=GEMINI_MODEL,
-                input=prompt,
-                system_instruction=instructions,
-                generation_config={"max_output_tokens": max_tokens},
-            )
-            text = (getattr(interaction, "output_text", "") or "").strip()
-        else:
-            response = client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=f"{instructions}\n\n{prompt}",
-                config={"max_output_tokens": max_tokens},
-            )
-            text = (getattr(response, "text", "") or "").strip()
+        resp = _requests.post(url, params={"key": api_key}, json=payload, timeout=90)
+        if resp.status_code != 200:
+            return "", f"HTTP {resp.status_code}: {resp.text[:200]}"
+        data = resp.json()
+        candidates = data.get("candidates") or []
+        if not candidates:
+            feedback = str(data.get("promptFeedback", ""))[:150]
+            return "", f"no candidates returned ({feedback})"
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        text = "".join(part.get("text", "") for part in parts).strip()
         if not text:
-            return "", "the model returned an empty response"
+            return "", f"empty text (finishReason={candidates[0].get('finishReason')})"
         return text, None
     except Exception as exc:
         return "", f"{type(exc).__name__}: {exc}"
 
 
-def summarize_text(text, summarizer, max_len=300):
+def summarize_text(text, summarizer, max_len=700):
     """Summarize review text with Gemini. Returns None when the model call fails."""
     if not summarizer or not text or len(text.strip()) < 50:
         return None
@@ -581,7 +583,7 @@ def generate_detailed_ai_summary(df, cluster_info, summarizer):
     if summarizer:
         probe, api_error = _gemini_generate(
             "Summarize this user feedback: Users are reporting issues with login and performance.",
-            max_tokens=80
+            max_tokens=400
         )
         api_works = bool(probe)
     if not api_works:
@@ -596,7 +598,7 @@ def generate_detailed_ai_summary(df, cluster_info, summarizer):
     all_reviews = df['content'].astype(str).tolist()[:50]
     combined_all = " | ".join([r[:150] for r in all_reviews if len(r) > 20])
     if api_works and combined_all:
-        report['overall_summary'] = summarize_text(f"Overall user feedback:\n{combined_all}", summarizer, max_len=400) or ""
+        report['overall_summary'] = summarize_text(f"Overall user feedback:\n{combined_all}", summarizer, max_len=1200) or ""
     if not report['overall_summary']:
         report['overall_summary'] = _fallback_summary(all_reviews, "All reviews")
 
@@ -606,7 +608,7 @@ def generate_detailed_ai_summary(df, cluster_info, summarizer):
         neg_reviews = negative_df['content'].astype(str).tolist()[:40]
         combined_neg = " | ".join([r[:150] for r in neg_reviews if len(r) > 20])
         if api_works and combined_neg:
-            report['negative_summary'] = summarize_text(f"Complaints from unhappy users:\n{combined_neg}", summarizer, max_len=400) or ""
+            report['negative_summary'] = summarize_text(f"Complaints from unhappy users:\n{combined_neg}", summarizer, max_len=900) or ""
         if not report['negative_summary']:
             report['negative_summary'] = _fallback_summary(neg_reviews, "Negative reviews")
         for review in neg_reviews[:5]:
@@ -618,7 +620,7 @@ def generate_detailed_ai_summary(df, cluster_info, summarizer):
         pos_reviews = positive_df['content'].astype(str).tolist()[:30]
         combined_pos = " | ".join([r[:150] for r in pos_reviews if len(r) > 20])
         if api_works and combined_pos:
-            report['positive_summary'] = summarize_text(f"What users praise:\n{combined_pos}", summarizer, max_len=300) or ""
+            report['positive_summary'] = summarize_text(f"What users praise:\n{combined_pos}", summarizer, max_len=700) or ""
         if not report['positive_summary']:
             report['positive_summary'] = _fallback_summary(pos_reviews, "Positive reviews")
         for review in pos_reviews[:3]:
@@ -635,7 +637,7 @@ def generate_detailed_ai_summary(df, cluster_info, summarizer):
                 combined = " | ".join([str(t)[:150] for t in texts if len(str(t)) > 20])
                 key = category_labels[label]
                 if api_works and combined:
-                    report[key] = summarize_text(f"Feedback about {label}:\n{combined}", summarizer, max_len=300) or ""
+                    report[key] = summarize_text(f"Feedback about {label}:\n{combined}", summarizer, max_len=700) or ""
                 if not report.get(key):
                     report[key] = _fallback_summary(texts, label)
 
